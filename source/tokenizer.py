@@ -1,6 +1,5 @@
 import json
-
-from source import config
+import os
 
 
 def merge(ids: list[int], pair: tuple, new_id: int) -> list[int]:
@@ -37,7 +36,9 @@ def token_pair_generator(text: str, times: int = 1) -> dict[int, tuple[int, int]
 
 
 def save_tokenizer(mapping, path):
-    with open(path, "w") as f:
+    if not os.path.exists(os.path.dirname(path)):
+        os.makedirs(os.path.dirname(path))
+    with open(path, "w+") as f:
         json.dump({str(k): list(v) for k, v in mapping.items()}, f, indent=2)
 
 
@@ -56,9 +57,7 @@ class Tokenizer:
 
     @classmethod
     def load(cls, path):
-        tok = cls(load_tokenizer(path))
-        config.vocab_size = tok.vocab_size
-        return tok
+        return cls(load_tokenizer(path))
 
     def encode(self, text: str) -> list[int]:
         tokens = text.encode("utf-8")
