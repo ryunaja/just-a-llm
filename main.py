@@ -94,6 +94,7 @@ def build_parser():
     train_cmd.add_argument("--seed", type=int, default=None, help=f"seed (default: {config.seed}, or the resumed run's value)")
     train_cmd.add_argument("--eval-every", type=positive_int, default=None, help=f"eval cadence (default: {config.eval_every}, or the resumed run's value)")
     train_cmd.add_argument("--eval-batches", type=positive_int, default=None, help=f"batches per eval (default: {config.eval_batches}, or the resumed run's value)")
+    train_cmd.add_argument("--ckpt-every", type=positive_int, default=None, help=f"steps between ckpt_last.pt + train_state.pt saves (default: {config.ckpt_every}, or the resumed run's value)")
     train_cmd.add_argument("--split", type=positive_float, default=None, help=f"training share of the tokens (default: {config.split_ratio}, or the resumed run's value)")
     train_cmd.add_argument("--device", choices=("auto", *devices.LADDER), default="auto", help="auto climbs cuda, xpu, mps, cpu")
 
@@ -297,13 +298,17 @@ def collect_resume(value, requested_ckpt, device):
     if state is not None:
         start_step, best_val = state["step"], state["best_val"]
     else:
+        # no train_state.pt: the config only records intent, a killed run never reached its
+        # planned end, so trust the log as evidence and never claim more progress than that
         recorded = parent_config.get("training") or {}
-        if recorded.get("steps") is None:
-            print(f"note: {parent_dir.name} never recorded its step count; numbering restarts at 0")
-            start_step = 0
-        else:
-            start_step = (parent_config.get("resumed_from") or {}).get("step", 0) + recorded["steps"]
+        planned = (parent_config.get("resumed_from") or {}).get("step", 0) + recorded["steps"] if recorded.get("steps") else 0
+        last_logged = int(logged[-1]["step"]) if logged else 0
+        start_step = min(planned, last_logged + 1) if planned else last_logged + 1
         best_val = min((entry["val"] for entry in logged), default=float("inf"))
+        print(
+            f"note: {parent_dir.name} has no {STATE_FILE}, so its optimizer state and exact stopping step are gone; "
+            f"continuing from step {start_step} with a fresh optimizer"
+        )
     return {
         "parent_dir": parent_dir,
         "parent_config": parent_config,
@@ -351,6 +356,7 @@ def run_train(args):
     seed = setting("seed", args.seed, config.seed)
     eval_every = setting("eval_every", args.eval_every, config.eval_every)
     eval_batches = setting("eval_batches", args.eval_batches, config.eval_batches)
+    ckpt_every = setting("ckpt_every", args.ckpt_every, config.ckpt_every)
     split_ratio = setting("split", args.split, config.split_ratio)
     if not 0 < split_ratio < 1:
         sys.exit(f"error: --split must be between 0 and 1, got {split_ratio}")
@@ -407,6 +413,7 @@ def run_train(args):
             "seed": seed,
             "eval_every": eval_every,
             "eval_batches": eval_batches,
+            "ckpt_every": ckpt_every,
             "device": str(device),
             "device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
             "torch": torch.__version__,
@@ -433,11 +440,17 @@ def run_train(args):
     if resume is not None:
         print(f"resumed:    {resume['parent_dir']} from {resume['checkpoint'].name}, step {first_step}, best val {recorded_best if recorded_best is not None else 'none yet'}")
     print(f"training:   steps {first_step} to {first_step + steps}, batch {batch_size}, lr {lr}, seed {seed}, on {device}")
+    print(f"checkpoint: ckpt_last.pt + train_state.pt every {ckpt_every} steps, and on exit even if interrupted")
     result = train(run_config, new_dir, device, resume)
-    print(
-        f"done: {new_dir} | best val {result['best_val']} | steps {result['steps'][0]}..{result['steps'][1]} "
-        f"in {result['seconds']}s | ckpt_best.pt, ckpt_last.pt, log.jsonl, train_state.pt"
-    )
+    completed = result["steps"][1] - result["steps"][0]
+    if result["interrupted"]:
+        print(f"stopped: {new_dir} | best val {result['best_val']} | {completed} of {steps} steps done")
+        print(f"continue: python -m main train --resume {new_dir.name} --steps {max(steps - completed, 1)}")
+    else:
+        print(
+            f"done: {new_dir} | best val {result['best_val']} | steps {result['steps'][0]}..{result['steps'][1]} "
+            f"in {result['seconds']}s | ckpt_best.pt, ckpt_last.pt, log.jsonl, train_state.pt"
+        )
 
 
 def resolve_checkpoint(folder, requested):

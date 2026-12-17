@@ -1,5 +1,6 @@
 import json
 import shutil
+import signal
 import time
 from pathlib import Path
 
@@ -16,11 +17,16 @@ SUMMARY_TEMPLATE = """# Run {name}
 
 Every choice this run made is in config.json, one line per eval is in log.jsonl,
 weights are ckpt_best.pt (lowest val) and ckpt_last.pt, and train_state.pt holds
-the optimizer/RNG state that --resume needs.
+the optimizer/RNG state that --resume needs. ckpt_last.pt and train_state.pt are
+rewritten every --ckpt-every steps and whenever this run stops, interrupted too.
 
 ## Predictions written before the results, results after
 
 """
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def estimate_loss(model, data, block_size, batch_size, device, batches) -> float:
@@ -52,6 +58,12 @@ def save_train_state(run_dir, optimizer, step, best_val, device) -> None:
     elif device.type == "mps":
         state["mps_rng"] = torch.mps.get_rng_state()
     torch.save(state, Path(run_dir) / STATE_FILE)
+
+
+def save_checkpoint(run_dir, model, optimizer, step, best_val, device) -> None:
+    """A point --resume can continue from: the weights and the state that produced them."""
+    torch.save(model.state_dict(), Path(run_dir) / "ckpt_last.pt")
+    save_train_state(run_dir, optimizer, step, best_val, device)
 
 
 def restore(resume, model, optimizer, device) -> None:
@@ -116,32 +128,53 @@ def train(run_config, run_dir, device=None, resume=None):
 
     first_step = start_step
     last_step = start_step + train_cfg["steps"]
+    ckpt_every = train_cfg.get("ckpt_every") or 0
+    completed = first_step
+    interrupted = False
     started = time.time()
+
+    try:
+        signal.signal(signal.SIGTERM, _interrupt)  # a plain kill should save too, not vanish
+    except ValueError:
+        pass  # not the main thread; SIGINT is still handled below
+
     with (run_dir / "log.jsonl").open("a", encoding="utf-8") as log:
         for line in carried:
             log.write(line + "\n")
         log.flush()
 
-        for step in range(first_step, last_step):
-            if step % train_cfg["eval_every"] == 0:
-                train_loss = estimate_loss(model, train_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
-                val_loss = estimate_loss(model, val_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
-                log.write(json.dumps({"step": step, "train": round(train_loss, 4), "val": round(val_loss, 4)}) + "\n")
-                log.flush()
-                marker = ""
-                if val_loss < best_val:
-                    best_val = val_loss
-                    torch.save(model.state_dict(), run_dir / "ckpt_best.pt")
-                    marker = "  <- best"
-                print(f"step {step:5d} | train {train_loss:.3f} | val {val_loss:.3f} | {time.time() - started:5.0f}s{marker}", flush=True)
+        try:
+            for step in range(first_step, last_step):
+                if step % train_cfg["eval_every"] == 0:
+                    train_loss = estimate_loss(model, train_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
+                    val_loss = estimate_loss(model, val_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
+                    log.write(json.dumps({"step": step, "train": round(train_loss, 4), "val": round(val_loss, 4)}) + "\n")
+                    log.flush()
+                    marker = ""
+                    if val_loss < best_val:
+                        best_val = val_loss
+                        torch.save(model.state_dict(), run_dir / "ckpt_best.pt")
+                        marker = "  <- best"
+                    print(f"step {step:5d} | train {train_loss:.3f} | val {val_loss:.3f} | {time.time() - started:5.0f}s{marker}", flush=True)
 
-            x, y = get_batch(train_ids, model_cfg["block_size"], train_cfg["batch_size"], device)
-            _, loss = model(x, y)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                x, y = get_batch(train_ids, model_cfg["block_size"], train_cfg["batch_size"], device)
+                _, loss = model(x, y)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                completed = step + 1
 
-        torch.save(model.state_dict(), run_dir / "ckpt_last.pt")
-        save_train_state(run_dir, optimizer, last_step, best_val, device)
+                if ckpt_every and completed % ckpt_every == 0 and completed < last_step:
+                    save_checkpoint(run_dir, model, optimizer, completed, best_val, device)
+                    print(f"step {completed:5d} | saved ckpt_last.pt and train_state.pt", flush=True)
+        except KeyboardInterrupt:
+            interrupted = True
+            print(f"\ninterrupted at step {completed}; saving ckpt_last.pt and train_state.pt", flush=True)
 
-    return {"best_val": round(best_val, 4), "seconds": round(time.time() - started, 1), "steps": (first_step, last_step)}
+    save_checkpoint(run_dir, model, optimizer, completed, best_val, device)
+    return {
+        "best_val": round(best_val, 4),
+        "seconds": round(time.time() - started, 1),
+        "steps": (first_step, completed),
+        "interrupted": interrupted,
+    }

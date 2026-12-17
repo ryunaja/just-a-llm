@@ -11,4 +11,5 @@ steps = 1000
 seed = 1337
 eval_every = 50
 eval_batches = 20
+ckpt_every = 200
 split_ratio = 0.9
