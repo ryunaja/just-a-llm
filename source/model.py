@@ -67,6 +67,7 @@ class GPT(nn.Module):
         self.lm_head.weight.data.normal_(mean=0, std=0.02)
         self.ln_f = nn.LayerNorm(d_model)
         self.blocks = nn.ModuleList([Block(d_model, n_head, block_size) for _ in range(n_layers)])
+        self.block_size = block_size
 
     def forward(self, idx, targets=None):
         B, T = idx.shape
@@ -88,3 +89,12 @@ class GPT(nn.Module):
             )
 
         return logits, loss
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0):
+        """Sample max_new_tokens more ids after each row of idx, appending to it."""
+        for _ in range(max_new_tokens):
+            logits, _ = self(idx[:, -self.block_size:])  # crop: position table and mask are block_size wide
+            probs = torch.softmax(logits[:, -1, :] / temperature, dim=-1)
+            idx = torch.cat([idx, torch.multinomial(probs, num_samples=1)], dim=1)
+        return idx
