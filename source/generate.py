@@ -8,7 +8,8 @@ from source.model import GPT
 from source.tokenizer import Tokenizer
 
 
-def load_run(run_dir, which="best", device="cpu"):
+def load_run(run_dir, which="best", device: torch.device | None = None):
+    device = torch.device("cpu") if device is None else device
     """Rebuild a model from a run directory: config.json names the tokenizer and the shapes."""
     run_dir = Path(run_dir)
     config_path = run_dir / "config.json"

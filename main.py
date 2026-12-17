@@ -19,6 +19,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import numpy as np
+
 REPO_ROOT = Path(__file__).resolve().parent
 TOKENIZERS = Path("artifacts/tokenizers")
 RUNS = Path("artifacts/runs")
@@ -252,7 +254,7 @@ def run_tokenize(args):
             "tokenizer_sha256": read_json(out / MANIFEST_FILE)["merges_sha256"],
             "corpus": str(corpus),
             "corpus_sha256": corpus_sha,
-            "n_tokens": int(len(ids)),
+            "n_tokens": len(ids),
             "max_id": int(ids.max()),
         },
     )
@@ -378,7 +380,7 @@ def verify_tokenizer(name, full=False):
             problems.append(f"{meta_path}: built with a different tokenizer build")
         if cache_meta.get("corpus_sha256") != meta.get("corpus_sha256"):
             problems.append(f"{meta_path}: built from a different corpus")
-        if cache_meta.get("n_tokens") != int(len(ids)):
+        if cache_meta.get("n_tokens") != len(ids):
             problems.append(f"{meta_path}: says {cache_meta.get('n_tokens')} tokens, archive holds {len(ids)}")
         if cache_meta.get("max_id") != int(ids.max()):
             problems.append(f"{meta_path}: says max id {cache_meta.get('max_id')}, archive holds {int(ids.max())}")
@@ -389,7 +391,7 @@ def verify_tokenizer(name, full=False):
             text = text[:REBUILD_PREFIX_CHARS]
             notes.append(f"re-tokenized the first {REBUILD_PREFIX_CHARS} characters of {corpus}")
         tok = Tokenizer.load(merges_path)
-        rebuilt = tok.encode(text)
+        rebuilt = np.array(tok.encode(text), dtype=ids.dtype)
         on_disk = ids[: len(rebuilt)]
         if len(rebuilt) != len(on_disk) or not (rebuilt == on_disk).all():
             mismatch = next((i for i, (a, b) in enumerate(zip(rebuilt, on_disk)) if a != b), None)
