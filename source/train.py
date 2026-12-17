@@ -1,17 +1,22 @@
 import json
+import shutil
 import time
 from pathlib import Path
 
 import torch
 
+from source import devices
 from source.data import get_batch, load_tokenized, split
 from source.manifest import write_json
 from source.model import GPT
 
+STATE_FILE = "train_state.pt"
+
 SUMMARY_TEMPLATE = """# Run {name}
 
 Every choice this run made is in config.json, one line per eval is in log.jsonl,
-weights are ckpt_best.pt (lowest val) and ckpt_last.pt.
+weights are ckpt_best.pt (lowest val) and ckpt_last.pt, and train_state.pt holds
+the optimizer/RNG state that --resume needs.
 
 ## Predictions written before the results, results after
 
@@ -32,8 +37,44 @@ def estimate_loss(model, data, block_size, batch_size, device, batches) -> float
     return total / batches
 
 
-def train(run_config, run_dir, device):
+def save_train_state(run_dir, optimizer, step, best_val, device) -> None:
+    """Everything needed to continue exactly where this run stopped."""
+    state = {
+        "optimizer": optimizer.state_dict(),
+        "step": step,
+        "best_val": best_val,
+        "device": str(device),
+        "rng": torch.get_rng_state(),
+        "torch": str(torch.__version__),  # plain str: torch.load keeps weights_only=True
+    }
+    if device.type == "cuda":
+        state["cuda_rng"] = torch.cuda.get_rng_state_all()
+    elif device.type == "mps":
+        state["mps_rng"] = torch.mps.get_rng_state()
+    torch.save(state, Path(run_dir) / STATE_FILE)
+
+
+def restore(resume, model, optimizer, device) -> None:
+    """Put a fresh model and optimizer into the state the parent run stopped in."""
+    model.load_state_dict(torch.load(resume["checkpoint"], map_location=device))
+    state = resume["state"]
+    if state is None:
+        print("note: the parent run has no train_state.pt; continuing its weights with a fresh optimizer")
+        return
+    optimizer.load_state_dict(state["optimizer"])
+    if state.get("device") != str(device):
+        print(f"note: the parent ran on {state.get('device')}, resuming on {device}; the RNG stream restarts")
+        return
+    torch.set_rng_state(state["rng"].cpu())
+    if device.type == "cuda" and state.get("cuda_rng") is not None:
+        torch.cuda.set_rng_state_all([rng.cpu() for rng in state["cuda_rng"]])
+    elif device.type == "mps" and state.get("mps_rng") is not None:
+        torch.mps.set_rng_state(state["mps_rng"].cpu())
+
+
+def train(run_config, run_dir, device=None, resume=None):
     """Write the config snapshot first, then train and log. Returns the summary numbers."""
+    device = devices.resolve() if device is None else device
     run_dir = Path(run_dir)
     model_cfg = run_config["model"]
     train_cfg = run_config["training"]
@@ -41,7 +82,10 @@ def train(run_config, run_dir, device):
     write_json(run_dir / "config.json", run_config)
     summary = run_dir / "summary.md"
     if not summary.exists():
-        summary.write_text(SUMMARY_TEMPLATE.format(name=run_dir.name), encoding="utf-8")
+        header = SUMMARY_TEMPLATE.format(name=run_dir.name)
+        if resume is not None:
+            header += f"Continued from {resume['parent_dir']} at step {resume['start_step']}.\n\n"
+        summary.write_text(header, encoding="utf-8")
 
     torch.manual_seed(train_cfg["seed"])
     ids = load_tokenized(run_config["data"]["path"])
@@ -56,10 +100,29 @@ def train(run_config, run_dir, device):
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=train_cfg["lr"])
 
+    start_step = 0
     best_val = float("inf")
+    carried = []
+    if resume is not None:
+        restore(resume, model, optimizer, device)
+        start_step = resume["start_step"]
+        best_val = resume["best_val"]
+        carried = resume["log_lines"] or []
+        # the inherited best_val must have a file behind it, otherwise this run vouches for
+        # a number no checkpoint in it can reproduce
+        parent_best = resume["parent_dir"] / "ckpt_best.pt"
+        if parent_best.exists():
+            shutil.copyfile(parent_best, run_dir / "ckpt_best.pt")
+
+    first_step = start_step
+    last_step = start_step + train_cfg["steps"]
     started = time.time()
     with (run_dir / "log.jsonl").open("a", encoding="utf-8") as log:
-        for step in range(train_cfg["steps"]):
+        for line in carried:
+            log.write(line + "\n")
+        log.flush()
+
+        for step in range(first_step, last_step):
             if step % train_cfg["eval_every"] == 0:
                 train_loss = estimate_loss(model, train_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
                 val_loss = estimate_loss(model, val_ids, model_cfg["block_size"], train_cfg["batch_size"], device, train_cfg["eval_batches"])
@@ -78,5 +141,7 @@ def train(run_config, run_dir, device):
             loss.backward()
             optimizer.step()
 
-    torch.save(model.state_dict(), run_dir / "ckpt_last.pt")
-    return {"best_val": round(best_val, 4), "seconds": round(time.time() - started, 1)}
+        torch.save(model.state_dict(), run_dir / "ckpt_last.pt")
+        save_train_state(run_dir, optimizer, last_step, best_val, device)
+
+    return {"best_val": round(best_val, 4), "seconds": round(time.time() - started, 1), "steps": (first_step, last_step)}

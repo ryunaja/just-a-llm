@@ -14,6 +14,8 @@ point at the file from anywhere: .venv/bin/python /path/to/just-a-llm/main.py ..
 """
 
 import argparse
+import json
+import math
 import os
 import sys
 from datetime import date
@@ -39,12 +41,12 @@ except ImportError:  # torch lives in the venv only, /usr/bin/python cannot see 
         f"       or activate it:   source {REPO_ROOT}/.venv/bin/activate"
     )
 
-from source import config
+from source import config, devices
 from source.data import encode_corpus, load_tokenized, save_tokenized
 from source.generate import load_run, sample
 from source.manifest import now, read_json, sha256_file, write_json
 from source.tokenizer import Tokenizer, save_tokenizer, token_pair_generator
-from source.train import train
+from source.train import STATE_FILE, train
 
 
 def positive_int(text):
@@ -69,7 +71,7 @@ def build_parser():
         epilog=(
             "layout\n"
             "  artifacts/tokenizers/<version>/merges.json + meta.json\n"
-            "  artifacts/runs/<date>-<letter>/config.json, log.jsonl, ckpt_best.pt, ckpt_last.pt, summary.md\n"
+            "  artifacts/runs/<date>-<letter>/config.json, log.jsonl, ckpt_best.pt, ckpt_last.pt, train_state.pt, summary.md\n"
             "  data/corpora/<text>.md, data/tokenized/<version>.npz + <version>.meta.json"
         ),
     )
@@ -80,18 +82,20 @@ def build_parser():
     tokenize.add_argument("--merges", type=positive_int, default=1000, help="merges to learn (default: 1000)")
     tokenize.add_argument("--out", required=True, help="new artifact folder, e.g. artifacts/tokenizers/v3")
 
-    train_cmd = commands.add_parser("train", help="train a run and write artifacts/runs/<name>/")
-    train_cmd.add_argument("--tokenizer", required=True, help="tokenizer version, e.g. v1")
+    train_cmd = commands.add_parser("train", help="train a new run, or continue an existing one, into a fresh run folder")
+    train_cmd.add_argument("--tokenizer", default=None, help="tokenizer version, e.g. v1 (inherited from --resume when resuming)")
+    train_cmd.add_argument("--resume", default=None, help="continue an existing run: a run folder or a name under artifacts/runs/")
+    train_cmd.add_argument("--resume-ckpt", choices=("last", "best"), default="last", help="parent checkpoint to continue from (default: last)")
     train_cmd.add_argument("--corpus", default=None, help="assert which corpus the cache came from (default: read it from the cache manifest)")
-    train_cmd.add_argument("--run", default=None, help="run folder name (default: <today>-<letter>)")
-    train_cmd.add_argument("--steps", type=positive_int, default=config.steps)
-    train_cmd.add_argument("--batch", type=positive_int, default=config.batch_size)
-    train_cmd.add_argument("--lr", type=positive_float, default=config.lr)
-    train_cmd.add_argument("--seed", type=int, default=config.seed)
-    train_cmd.add_argument("--eval-every", type=positive_int, default=config.eval_every)
-    train_cmd.add_argument("--eval-batches", type=positive_int, default=config.eval_batches)
-    train_cmd.add_argument("--split", type=positive_float, default=config.split_ratio, help="training share of the tokens (default: 0.9)")
-    train_cmd.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    train_cmd.add_argument("--run", default=None, help="new run folder name (default: <today>-<letter>)")
+    train_cmd.add_argument("--steps", type=positive_int, default=None, help=f"steps this run performs (default: {config.steps}, or the resumed run's value)")
+    train_cmd.add_argument("--batch", type=positive_int, default=None, help=f"batch size (default: {config.batch_size}, or the resumed run's value)")
+    train_cmd.add_argument("--lr", type=positive_float, default=None, help=f"learning rate (default: {config.lr}, or the resumed run's value)")
+    train_cmd.add_argument("--seed", type=int, default=None, help=f"seed (default: {config.seed}, or the resumed run's value)")
+    train_cmd.add_argument("--eval-every", type=positive_int, default=None, help=f"eval cadence (default: {config.eval_every}, or the resumed run's value)")
+    train_cmd.add_argument("--eval-batches", type=positive_int, default=None, help=f"batches per eval (default: {config.eval_batches}, or the resumed run's value)")
+    train_cmd.add_argument("--split", type=positive_float, default=None, help=f"training share of the tokens (default: {config.split_ratio}, or the resumed run's value)")
+    train_cmd.add_argument("--device", choices=("auto", *devices.LADDER), default="auto", help="auto climbs cuda, xpu, mps, cpu")
 
     generate = commands.add_parser("generate", help="sample from a run directory")
     generate.add_argument("--run", required=True, help="run folder, e.g. artifacts/runs/2026-12-18-a")
@@ -99,7 +103,7 @@ def build_parser():
     generate.add_argument("--prompt", default="The ")
     generate.add_argument("--max-tokens", type=positive_int, default=150)
     generate.add_argument("--temperature", type=positive_float, default=0.8, help="must be > 0 (default: 0.8)")
-    generate.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    generate.add_argument("--device", choices=("auto", *devices.LADDER), default="auto", help="auto climbs cuda, xpu, mps, cpu")
 
     verify = commands.add_parser("verify", help="check manifests and rebuild artifacts from their inputs")
     verify.add_argument("--tokenizer", default=None, help="verify one tokenizer version (default: all)")
@@ -144,11 +148,10 @@ def next_run_name():
 
 
 def resolve_device(requested):
-    if requested == "cuda" and not torch.cuda.is_available():
-        sys.exit("error: --device cuda was requested but torch.cuda.is_available() is False")
-    if requested == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(requested)
+    try:
+        return devices.resolve(requested)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
 
 
 def enter_repo_root():
@@ -261,9 +264,99 @@ def run_tokenize(args):
     print(f"saved {npz_path} ({len(ids)} tokens, max id {int(ids.max())})")
 
 
+def resolve_run_path(value):
+    """Accept either a run folder or a bare run name under artifacts/runs/."""
+    direct = Path(value)
+    if (direct / "config.json").exists():
+        return direct
+    candidate = run_dir(value)
+    if (candidate / "config.json").exists():
+        return candidate
+    known = ", ".join(available_runs()) or "none yet"
+    sys.exit(f"error: no run at {value} ({value}/config.json or {candidate}/config.json)\n       known runs: {known}")
+
+
+def collect_resume(value, requested_ckpt, device):
+    """Gather what a resumed run needs, checking the parent before anything is written."""
+    parent_dir = resolve_run_path(value)
+    parent_config = read_json(parent_dir / "config.json")
+    checkpoint = parent_dir / f"ckpt_{requested_ckpt}.pt"
+    if not checkpoint.exists():
+        other = "last" if requested_ckpt == "best" else "best"
+        hint = f"try --resume-ckpt {other}" if (parent_dir / f"ckpt_{other}.pt").exists() else "it has no checkpoint to continue from"
+        sys.exit(f"error: {checkpoint} does not exist; {hint}")
+
+    state_file = parent_dir / STATE_FILE
+    # cpu on purpose: the saved RNG tensors must stay CPU to be restorable, and the optimizer
+    # state is cast onto the parameters' device by load_state_dict
+    state = torch.load(state_file, map_location="cpu") if state_file.exists() else None
+    log_path = parent_dir / "log.jsonl"
+    log_lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
+    logged = [json.loads(line) for line in log_lines if line.strip()]
+
+    if state is not None:
+        start_step, best_val = state["step"], state["best_val"]
+    else:
+        recorded = parent_config.get("training") or {}
+        if recorded.get("steps") is None:
+            print(f"note: {parent_dir.name} never recorded its step count; numbering restarts at 0")
+            start_step = 0
+        else:
+            start_step = (parent_config.get("resumed_from") or {}).get("step", 0) + recorded["steps"]
+        best_val = min((entry["val"] for entry in logged), default=float("inf"))
+    return {
+        "parent_dir": parent_dir,
+        "parent_config": parent_config,
+        "checkpoint": checkpoint,
+        "state_file": state_file,
+        "state": state,
+        "start_step": start_step,
+        "best_val": best_val,
+        "log_lines": log_lines,
+    }
+
+
 def run_train(args):
-    folder, meta = check_tokenizer(args.tokenizer)
-    npz_path, meta_path, cache_meta = check_cache(args.tokenizer, meta)
+    device = resolve_device(args.device)
+
+    resume = None
+    parent_training = {}
+    recorded_best = None
+    tokenizer_name = args.tokenizer
+    if args.resume is not None:
+        resume = collect_resume(args.resume, args.resume_ckpt, device)
+        parent_config = resume["parent_config"]
+        parent_training = parent_config.get("training") or {}
+        parent_tokenizer = parent_config["tokenizer"]["name"]
+        if tokenizer_name is not None and tokenizer_name != parent_tokenizer:
+            sys.exit(
+                f"error: {resume['parent_dir'].name} trained with tokenizer {parent_tokenizer}, "
+                f"so --tokenizer {tokenizer_name} cannot continue it"
+            )
+        tokenizer_name = parent_tokenizer
+    elif tokenizer_name is None:
+        sys.exit("error: --tokenizer is required unless you --resume a run")
+
+    def setting(name, given, fallback):
+        """An explicit flag wins, then the resumed run's own value, then the config default."""
+        if given is not None:
+            return given
+        if parent_training.get(name) is not None:
+            return parent_training[name]
+        return fallback
+
+    steps = setting("steps", args.steps, config.steps)
+    batch_size = setting("batch_size", args.batch, config.batch_size)
+    lr = setting("lr", args.lr, config.lr)
+    seed = setting("seed", args.seed, config.seed)
+    eval_every = setting("eval_every", args.eval_every, config.eval_every)
+    eval_batches = setting("eval_batches", args.eval_batches, config.eval_batches)
+    split_ratio = setting("split", args.split, config.split_ratio)
+    if not 0 < split_ratio < 1:
+        sys.exit(f"error: --split must be between 0 and 1, got {split_ratio}")
+
+    tokenizer_folder, meta = check_tokenizer(tokenizer_name)
+    npz_path, meta_path, cache_meta = check_cache(tokenizer_name, meta)
 
     corpus = Path(args.corpus) if args.corpus is not None else Path(cache_meta["corpus"])
     if not corpus.exists():
@@ -274,20 +367,20 @@ def run_train(args):
             f"       rebuild it: python -m main tokenize --corpus {corpus} "
             f"--merges {meta['merges']} --out {tokenizer_dir(next_version())}"
         )
-    if not 0 < args.split < 1:
-        sys.exit(f"error: --split must be between 0 and 1, got {args.split}")
 
     name = args.run if args.run is not None else next_run_name()
-    folder = run_dir(name)
-    refuse_existing(folder, "runs are immutable, pick another --run name")
+    if resume is not None and name == resume["parent_dir"].name:
+        sys.exit(f"error: {name} is the run you are resuming; runs are immutable, pick a new --run name")
+    new_dir = run_dir(name)
+    refuse_existing(new_dir, "runs are immutable, pick another --run name")
 
-    device = resolve_device(args.device)
+    first_step = 0 if resume is None else resume["start_step"]
     run_config = {
         "created": now(),
         "argv": ["python -m main"] + sys.argv[1:],
         "tokenizer": {
-            "name": args.tokenizer,
-            "path": str(tokenizer_dir(args.tokenizer)),
+            "name": tokenizer_name,
+            "path": str(tokenizer_folder),
             "merges_file": MERGES_FILE,
             "merges_sha256": meta["merges_sha256"],
             "vocab_size": meta["vocab_size"],
@@ -298,7 +391,7 @@ def run_train(args):
             "corpus": str(corpus),
             "corpus_sha256": cache_meta["corpus_sha256"],
             "n_tokens": cache_meta["n_tokens"],
-            "split": args.split,
+            "split": split_ratio,
         },
         "model": {
             "vocab_size": meta["vocab_size"],
@@ -308,25 +401,43 @@ def run_train(args):
             "n_layers": config.n_layers,
         },
         "training": {
-            "steps": args.steps,
-            "batch_size": args.batch,
-            "lr": args.lr,
-            "seed": args.seed,
-            "eval_every": args.eval_every,
-            "eval_batches": args.eval_batches,
+            "steps": steps,
+            "batch_size": batch_size,
+            "lr": lr,
+            "seed": seed,
+            "eval_every": eval_every,
+            "eval_batches": eval_batches,
             "device": str(device),
             "device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
             "torch": torch.__version__,
         },
     }
+    if resume is not None:
+        inherited_best = resume["best_val"]
+        recorded_best = round(inherited_best, 6) if math.isfinite(inherited_best) else None
+        run_config["resumed_from"] = {
+            "run": resume["parent_dir"].name,
+            "path": str(resume["parent_dir"]),
+            "config": str(resume["parent_dir"] / "config.json"),
+            "checkpoint": resume["checkpoint"].name,
+            "checkpoint_sha256": sha256_file(resume["checkpoint"]),
+            "state": resume["state_file"].name if resume["state"] is not None else None,
+            "step": resume["start_step"],
+            "best_val": recorded_best,
+        }
 
-    print(f"run:        {folder}")
-    print(f"tokenizer:  {args.tokenizer} ({meta['vocab_size']} tokens, {str(meta['merges_sha256'])[:12]}...)")
+    print(f"run:        {new_dir}")
+    print(f"tokenizer:  {tokenizer_name} ({meta['vocab_size']} tokens, {str(meta['merges_sha256'])[:12]}...)")
     print(f"corpus:     {corpus} ({cache_meta['n_tokens']} tokens, {str(cache_meta['corpus_sha256'])[:12]}...)")
     print(f"model:      {run_config['model']}")
-    print(f"training:   {args.steps} steps, batch {args.batch}, lr {args.lr}, seed {args.seed}, on {device}")
-    result = train(run_config, folder, device)
-    print(f"done: {folder} | best val {result['best_val']} in {result['seconds']}s | ckpt_best.pt, ckpt_last.pt, log.jsonl")
+    if resume is not None:
+        print(f"resumed:    {resume['parent_dir']} from {resume['checkpoint'].name}, step {first_step}, best val {recorded_best if recorded_best is not None else 'none yet'}")
+    print(f"training:   steps {first_step} to {first_step + steps}, batch {batch_size}, lr {lr}, seed {seed}, on {device}")
+    result = train(run_config, new_dir, device, resume)
+    print(
+        f"done: {new_dir} | best val {result['best_val']} | steps {result['steps'][0]}..{result['steps'][1]} "
+        f"in {result['seconds']}s | ckpt_best.pt, ckpt_last.pt, log.jsonl, train_state.pt"
+    )
 
 
 def resolve_checkpoint(folder, requested):
@@ -336,14 +447,14 @@ def resolve_checkpoint(folder, requested):
 
 
 def run_generate(args):
-    folder = Path(args.run)
+    folder = resolve_run_path(args.run)
     device = resolve_device(args.device)
     which = resolve_checkpoint(folder, args.ckpt)
     try:
         model, tok, run_config = load_run(folder, which, device)
     except (FileNotFoundError, ValueError) as error:
         sys.exit(f"error: {error}")
-    print(f"run {folder.name} | tokenizer {run_config['tokenizer']['name']} | ckpt_{which}.pt", file=sys.stderr)
+    print(f"run {folder.name} | tokenizer {run_config['tokenizer']['name']} | ckpt_{which}.pt | {device}", file=sys.stderr)
     print(sample(model, tok, args.prompt, args.max_tokens, args.temperature, device))
 
 
@@ -424,6 +535,14 @@ def verify_run(name):
     elif sha256_file(npz_path) != run_config["data"]["sha256"]:
         problems.append(f"{npz_path}: sha256 does not match what this run recorded")
 
+    resumed = run_config.get("resumed_from")
+    if resumed:
+        parent_config_path = Path(resumed["config"])
+        if not parent_config_path.exists():
+            problems.append(f"{parent_config_path}: the run this one resumed from is gone")
+        elif (read_json(parent_config_path).get("tokenizer") or {}).get("merges_sha256") != run_config["tokenizer"]["merges_sha256"]:
+            problems.append(f"{parent_config_path}: the parent ran with a different tokenizer")
+
     model_cfg = run_config["model"]
     for which in ("best", "last"):
         checkpoint = folder / f"ckpt_{which}.pt"
@@ -433,7 +552,7 @@ def verify_run(name):
             else:
                 problems.append(f"{checkpoint}: missing")
             continue
-        state = torch.load(checkpoint, map_location="cpu")
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
         vocab, d_model = state["token_embedding_table.weight"].shape
         block_size = state["position_embedding_table.weight"].shape[0]
         layers = len({key.split(".")[1] for key in state if key.startswith("blocks.")})
@@ -453,9 +572,9 @@ def run_verify(args):
     checked = 0
 
     if args.tokenizer:
-        tokenizers, runs = [args.tokenizer], ([args.run] if args.run else [])
+        tokenizers, runs = [args.tokenizer], ([resolve_run_path(args.run).name] if args.run else [])
     elif args.run:
-        tokenizers, runs = [], [args.run]
+        tokenizers, runs = [], [resolve_run_path(args.run).name]
     else:
         tokenizers, runs = available_tokenizers(), available_runs()
 

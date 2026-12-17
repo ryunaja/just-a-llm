@@ -3,13 +3,14 @@ from pathlib import Path
 
 import torch
 
+from source import devices
 from source.manifest import read_json
 from source.model import GPT
 from source.tokenizer import Tokenizer
 
 
 def load_run(run_dir, which="best", device: torch.device | None = None):
-    device = torch.device("cpu") if device is None else device
+    device = devices.resolve() if device is None else device
     """Rebuild a model from a run directory: config.json names the tokenizer and the shapes."""
     run_dir = Path(run_dir)
     config_path = run_dir / "config.json"
@@ -32,7 +33,7 @@ def load_run(run_dir, which="best", device: torch.device | None = None):
 
     model = GPT(model_cfg["vocab_size"], model_cfg["block_size"], model_cfg["d_model"], model_cfg["n_head"], model_cfg["n_layers"])
     try:
-        model.load_state_dict(torch.load(checkpoint, map_location=device))
+        model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
     except RuntimeError as error:
         raise ValueError(f"{checkpoint} does not match the shapes in {config_path}: {error}") from error
     return model.to(device).eval(), tok, run_config
