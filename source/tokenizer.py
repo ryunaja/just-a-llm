@@ -1,5 +1,7 @@
 import json
 
+from source import config
+
 
 def merge(ids: list[int], pair: tuple, new_id: int) -> list[int]:
     out: list = []
@@ -53,7 +55,10 @@ class Tokenizer:
         self.mapping = mapping
 
     @classmethod
-    def load(cls, path): return cls(load_tokenizer(path))
+    def load(cls, path):
+        tok = cls(load_tokenizer(path))
+        config.vocab_size = tok.vocab_size
+        return tok
 
     def encode(self, text: str) -> list[int]:
         tokens = text.encode("utf-8")
