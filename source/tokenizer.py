@@ -1,4 +1,4 @@
-import timeit
+import json
 
 
 def merge(ids: list[int], pair: tuple, new_id: int) -> list[int]:
@@ -34,63 +34,43 @@ def token_pair_generator(text: str, times: int = 1) -> dict[int, tuple[int, int]
     return out
 
 
-def encode(text: str, mapping: dict[int, tuple[int, int]]) -> list[int]:
-    tokens = text.encode("utf-8")
-    out = list(tokens)
-    for new_id, pair in mapping.items():
-        out = merge(out, pair, new_id)
-    return out
+def save_tokenizer(mapping, path):
+    with open(path, "w") as f:
+        json.dump({str(k): list(v) for k, v in mapping.items()}, f, indent=2)
 
 
-def decode(tokens: list[int], mapping: dict[int, tuple[int, int]]) -> str:
-    out = list(tokens)
-    i = 0
-    while i < len(out):
-        if out[i] in mapping:
-            out[i:i + 1] = mapping[out[i]]
-        else:
-            i += 1
-    return bytes(out).decode("utf-8", errors="replace")
+def load_tokenizer(path):
+    with open(path) as f:
+        raw = json.load(f)
+    return {int(k): tuple(v) for k, v in raw.items()}
 
 
-def main():
-    with open("test_text/text_chunk_token.md", "r", encoding="utf-8") as f:
-        text_source = f.read()
-    with open("test_text/text_chunk1.md", "r", encoding="utf-8") as f:
-        text_general1 = f.read()
-    with open("test_text/text_chunk2.md", "r", encoding="utf-8") as f:
-        text_general2 = f.read()
-    # mapping ration at each interation scale 200, 500, 2000, 8000
-    mappings: dict[int, dict[int, tuple[int, int]]] = {}
+class Tokenizer:
+    mapping:dict[int, tuple[int, int]]
+    def __init__(self, mapping:dict[int, tuple[int, int]] | None=None) -> None:
+        if mapping is None:
+            mapping = {}
+        self.mapping = mapping
 
-    def timed_generate(times: int) -> None:
-        mappings[times] = token_pair_generator(text_source, times)
+    @classmethod
+    def load(cls, path): return cls(load_tokenizer(path))
 
-    def mapping_ratio(text: str, mapping: dict[int, tuple[int, int]]) -> float:
-        return len(text.encode("utf-8")) / len(encode(text, mapping))
+    def encode(self, text: str) -> list[int]:
+        tokens = text.encode("utf-8")
+        out = list(tokens)
+        for new_id, pair in self.mapping.items():
+            out = merge(out, pair, new_id)
+        return out
 
-    iter200 = timeit.timeit(lambda: timed_generate(200), number=1)
-    iter500 = timeit.timeit(lambda: timed_generate(500), number=1)
-    iter2000 = timeit.timeit(lambda: timed_generate(2000), number=1)
-    iter8000 = timeit.timeit(lambda: timed_generate(8000), number=1)
+    def decode(self, tokens: list[int]) -> str:
+        out = list(tokens)
+        i = 0
+        while i < len(out):
+            if out[i] in self.mapping:
+                out[i:i + 1] = self.mapping[out[i]]
+            else:
+                i += 1
+        return bytes(out).decode("utf-8", errors="replace")
 
-    for times, mapping in mappings.items():
-        ratio_source = mapping_ratio(text_source, mapping)
-        ratio_general1 = mapping_ratio(text_general1, mapping)
-        ratio_general2 = mapping_ratio(text_general2, mapping)
-        print(
-            f"Mapping ratio for {times} iterations (bytes per token) - "
-            f"text_source: {ratio_source:.6f}, "
-            f"text_general1: {ratio_general1:.6f}, "
-            f"text_general2: {ratio_general2:.6f}"
-        )
-
-    print(f"Time taken for 200 iterations: {iter200:.6f} seconds")
-    print(f"Time taken for 500 iterations: {iter500:.6f} seconds")
-    print(f"Time taken for 2000 iterations: {iter2000:.6f} seconds")
-    print(f"Time taken for 8000 iterations: {iter8000:.6f} seconds")
-
-
-
-if __name__ == "__main__":
-    main()
+    @property
+    def vocab_size(self): return 256 + len(self.mapping)

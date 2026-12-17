@@ -1,2 +1,5 @@
 /test_text
-/source/__pycache__/
+/source/__pycache__
+/__pycache__
+/data
+/artifacts
