@@ -30,19 +30,31 @@ def read_config(run_dir):
     return json.loads(config_path.read_text(encoding="utf-8"))
 
 
+# Horizontal reference lines get their own colours from this palette, so two references
+# never look identical and none of them is mistaken for a run curve (runs are solid/dashed).
+REFERENCE_COLORS = ("tab:red", "tab:purple", "tab:brown", "tab:pink", "tab:olive", "tab:cyan", "tab:gray", "black")
+
+
 def parse_reference(text):
-    """'label=value' or a bare number, comma separated, into (label, value) pairs."""
+    """'label=value@color', 'label=value' or a bare number, comma separated.
+
+    Returns (label, value, color) triples; color is None when the caller should pick one.
+    """
     references = []
     for part in text.split(","):
         part = part.strip()
         if not part:
             continue
+        color = None
+        if "@" in part:
+            part, _, color = part.partition("@")
+            color = color.strip() or None
         label, _, raw = part.partition("=")
         try:
             value = float(raw if "=" in part else part)
         except ValueError:
             raise ValueError(f"--reference {part!r} is not a number or label=number") from None
-        references.append(((label.strip() or f"{value:g}") if "=" in part else f"ref {value:g}", value))
+        references.append((((label.strip() or f"{value:g}") if "=" in part else f"ref {value:g}"), value, color))
     return references
 
 
@@ -92,14 +104,35 @@ def plot_runs(run_dirs, metrics=("train", "val"), references=(), init_loss=False
     if drew_resume:
         ax.plot([], [], ":", color="gray", alpha=0.6, label="resume point")
 
-    for label, value in references:
-        ax.axhline(value, color="black", linestyle=":", linewidth=1.1, alpha=0.65, label=label)
+    from matplotlib.colors import is_color_like
+
+    color_index = 0
+
+    def reference_color(chosen):
+        nonlocal color_index
+        if chosen is not None:
+            if not is_color_like(chosen):
+                raise ValueError(f"unknown colour {chosen!r} in --reference; use a matplotlib colour name or hex")
+            return chosen
+        color = REFERENCE_COLORS[color_index % len(REFERENCE_COLORS)]
+        color_index += 1
+        return color
+
+    for label, value, chosen in references:
+        ax.axhline(value, color=reference_color(chosen), linestyle=":", linewidth=1.4, alpha=0.85, label=label)
 
     if init_loss:
         vocabs = sorted({run["config"].get("model", {}).get("vocab_size") for run in series} - {None})
         for vocab in vocabs:
             value = math.log(vocab)
-            ax.axhline(value, color="tab:red", linestyle="-.", linewidth=1.1, alpha=0.8, label=f"ln V = {value:.4f} (V={vocab})")
+            ax.axhline(
+                value,
+                color=reference_color(None),
+                linestyle="-.",
+                linewidth=1.4,
+                alpha=0.85,
+                label=f"ln V = {value:.4f} (V={vocab})",
+            )
 
     ax.set_xlabel("step")
     ax.set_ylabel("loss (nats)")

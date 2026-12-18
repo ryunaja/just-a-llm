@@ -2,8 +2,12 @@
 
     python -m main tokenize --corpus data/corpora/text.md --merges 270 --out artifacts/tokenizers/v3
     python -m main train    --tokenizer v1 --steps 2000 --batch 32
+    python -m main train    --resume 2026-12-18-a --steps 3000 --ckpt best
     python -m main generate --run artifacts/runs/2026-12-18-a --prompt "The room " --max-tokens 150
     python -m main verify   --tokenizer v1
+    python -m main plot     --runs 2026-12-18-b 2026-12-18-c --reference bigram=2.551 --init-loss
+
+vistualizer.py is an alias for the plot command: python vistualizer.py --runs artifacts/runs
 
 Artifacts are immutable and versioned: a version is never rewritten in place, and
 every derived file carries a manifest naming its inputs by sha256. Names, not paths,
@@ -79,7 +83,8 @@ def build_parser():
             "layout\n"
             "  artifacts/tokenizers/<version>/merges.json + meta.json\n"
             "  artifacts/runs/<date>-<letter>/config.json, log.jsonl, ckpt_best.pt, ckpt_last.pt, train_state.pt, summary.md\n"
-            "  data/corpora/<text>.md, data/tokenized/<version>.npz + <version>.meta.json"
+            "  data/corpora/<text>.md, data/tokenized/<version>.npz + <version>.meta.json\n"
+            "  artifacts/plots/*.png  (plot output, default artifacts/plots/training_curves.png)"
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="{tokenize,train,generate,verify,plot}")
@@ -133,7 +138,7 @@ def build_parser():
     plot = commands.add_parser("plot", help="plot loss curves from run logs", allow_abbrev=False)
     plot.add_argument("--runs", nargs="+", default=None, help="run names, run folders, or a folder holding runs (default: every run in artifacts/runs)")
     plot.add_argument("--metrics", nargs="+", choices=("train", "val"), default=["train", "val"], help="curves to draw (default: both; logs hold train and val loss only)")
-    plot.add_argument("--reference", action="append", default=[], metavar="LABEL=VALUE", help="horizontal reference line, repeatable and comma separated, e.g. --reference bigram=2.551,6.2657")
+    plot.add_argument("--reference", action="append", default=[], metavar="LABEL=VALUE[@COLOR]", help="horizontal reference line, repeatable and comma separated; each gets its own colour unless you set one, e.g. --reference bigram=2.551,6.2657@tab:green")
     plot.add_argument("--init-loss", action="store_true", help="draw ln(vocab_size), the estimated initial loss, from each run's config.json")
     plot.add_argument("--no-events", action="store_true", help="do not mark resume points from the log's event lines")
     plot.add_argument("--output", default="artifacts/plots/training_curves.png", help="where to save the figure")
