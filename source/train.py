@@ -20,13 +20,22 @@ weights are ckpt_best.pt (lowest val) and ckpt_last.pt, and train_state.pt holds
 the optimizer/RNG state that --resume needs. ckpt_last.pt and train_state.pt are
 rewritten every --ckpt-every steps and whenever this run stops, interrupted too.
 
+log.jsonl mixes two kinds of line: eval lines carry step/train/val, event lines
+carry an "event" key - resumed, stopped (with the signal that fired) and done.
+
 ## Predictions written before the results, results after
 
 """
 
 
-def _interrupt(signum, frame):
-    raise KeyboardInterrupt
+def _interrupt(signum, _frame):
+    """A plain kill should save and say who did it, not vanish."""
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def _log_event(log, payload) -> None:
+    log.write(json.dumps(payload) + "\n")
+    log.flush()
 
 
 def estimate_loss(model, data, block_size, batch_size, device, batches) -> float:
@@ -71,7 +80,9 @@ def restore(resume, model, optimizer, device) -> None:
     model.load_state_dict(torch.load(resume["checkpoint"], map_location=device))
     state = resume["state"]
     if state is None:
-        print("note: the parent run has no train_state.pt; continuing its weights with a fresh optimizer")
+        if not resume.get("state_reason_shown"):
+            reason = resume.get("state_reason") or "the parent run has no train_state.pt"
+            print(f"note: {reason}; continuing its weights with a fresh optimizer")
         return
     optimizer.load_state_dict(state["optimizer"])
     if state.get("device") != str(device):
@@ -131,10 +142,11 @@ def train(run_config, run_dir, device=None, resume=None):
     ckpt_every = train_cfg.get("ckpt_every") or 0
     completed = first_step
     interrupted = False
+    stopped_by = None
     started = time.time()
 
     try:
-        signal.signal(signal.SIGTERM, _interrupt)  # a plain kill should save too, not vanish
+        signal.signal(signal.SIGTERM, _interrupt)
     except ValueError:
         pass  # not the main thread; SIGINT is still handled below
 
@@ -142,6 +154,8 @@ def train(run_config, run_dir, device=None, resume=None):
         for line in carried:
             log.write(line + "\n")
         log.flush()
+        if resume is not None:
+            _log_event(log, {"event": "resumed", "from": resume["parent_dir"].name, "checkpoint": resume["checkpoint"].name, "step": start_step})
 
         try:
             for step in range(first_step, last_step):
@@ -167,9 +181,13 @@ def train(run_config, run_dir, device=None, resume=None):
                 if ckpt_every and completed % ckpt_every == 0 and completed < last_step:
                     save_checkpoint(run_dir, model, optimizer, completed, best_val, device)
                     print(f"step {completed:5d} | saved ckpt_last.pt and train_state.pt", flush=True)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as interrupt:
             interrupted = True
-            print(f"\ninterrupted at step {completed}; saving ckpt_last.pt and train_state.pt", flush=True)
+            stopped_by = str(interrupt) or "SIGINT"
+            print(f"\ninterrupted by {stopped_by} at step {completed}; saving ckpt_last.pt and train_state.pt", flush=True)
+            _log_event(log, {"event": "stopped", "signal": stopped_by, "step": completed, "planned": last_step})
+        else:
+            _log_event(log, {"event": "done", "step": completed})
 
     save_checkpoint(run_dir, model, optimizer, completed, best_val, device)
     return {
@@ -177,4 +195,5 @@ def train(run_config, run_dir, device=None, resume=None):
         "seconds": round(time.time() - started, 1),
         "steps": (first_step, completed),
         "interrupted": interrupted,
+        "signal": stopped_by,
     }

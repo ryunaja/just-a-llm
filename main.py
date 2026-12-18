@@ -23,6 +23,11 @@ from pathlib import Path
 
 import numpy as np
 
+# Triton 3.9 warns once per process that its FP-fusion default changes in 3.10. Pin the
+# behaviour we have today so the warning stays quiet and numerics do not shift under us.
+# Set before torch is imported below; setdefault, so an explicit value in the environment wins.
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 REPO_ROOT = Path(__file__).resolve().parent
 TOKENIZERS = Path("artifacts/tokenizers")
 RUNS = Path("artifacts/runs")
@@ -45,6 +50,7 @@ from source import config, devices
 from source.data import encode_corpus, load_tokenized, save_tokenized
 from source.generate import load_run, sample
 from source.manifest import now, read_json, sha256_file, write_json
+from source.plot import parse_reference, plot_runs
 from source.tokenizer import Tokenizer, save_tokenizer, token_pair_generator
 from source.train import STATE_FILE, train
 
@@ -66,6 +72,7 @@ def positive_float(text):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="main.py",
+        allow_abbrev=False,  # --ckpt-e must not silently mean --ckpt-every
         description="Byte-level BPE, GPT training and sampling: tokenize, train, generate, verify.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -75,20 +82,32 @@ def build_parser():
             "  data/corpora/<text>.md, data/tokenized/<version>.npz + <version>.meta.json"
         ),
     )
-    commands = parser.add_subparsers(dest="command", metavar="{tokenize,train,generate,verify}")
+    commands = parser.add_subparsers(dest="command", metavar="{tokenize,train,generate,verify,plot}")
 
-    tokenize = commands.add_parser("tokenize", help="learn a tokenizer and cache its tokenized corpus")
+    tokenize = commands.add_parser("tokenize", help="learn a tokenizer and cache its tokenized corpus", allow_abbrev=False)
     tokenize.add_argument("--corpus", required=True, help="raw text file, e.g. data/corpora/text.md")
     tokenize.add_argument("--merges", type=positive_int, default=1000, help="merges to learn (default: 1000)")
     tokenize.add_argument("--out", required=True, help="new artifact folder, e.g. artifacts/tokenizers/v3")
 
-    train_cmd = commands.add_parser("train", help="train a new run, or continue an existing one, into a fresh run folder")
+    train_cmd = commands.add_parser("train", help="train a new run, or continue an existing one, into a fresh run folder", allow_abbrev=False)
     train_cmd.add_argument("--tokenizer", default=None, help="tokenizer version, e.g. v1 (inherited from --resume when resuming)")
     train_cmd.add_argument("--resume", default=None, help="continue an existing run: a run folder or a name under artifacts/runs/")
-    train_cmd.add_argument("--resume-ckpt", choices=("last", "best"), default="last", help="parent checkpoint to continue from (default: last)")
+    train_cmd.add_argument(
+        "--ckpt",
+        "--resume-ckpt",  # old spelling, accepted so existing commands keep working
+        dest="ckpt",
+        choices=("last", "best"),
+        default=None,
+        help=(
+            "only with --resume: which checkpoint of that run to continue from. 'last' is the most recent save "
+            "and restores optimizer and RNG from train_state.pt; 'best' is the lowest-val eval, whose step is read "
+            "from log.jsonl and whose optimizer starts fresh because train_state.pt describes ckpt_last.pt "
+            "(default: last)"
+        ),
+    )
     train_cmd.add_argument("--corpus", default=None, help="assert which corpus the cache came from (default: read it from the cache manifest)")
     train_cmd.add_argument("--run", default=None, help="new run folder name (default: <today>-<letter>)")
-    train_cmd.add_argument("--steps", type=positive_int, default=None, help=f"steps this run performs (default: {config.steps}, or the resumed run's value)")
+    train_cmd.add_argument("--steps", type=positive_int, default=None, help=f"absolute step to stop at (fresh run: {config.steps}; resumed run: the parent's planned stop, unless overridden)")
     train_cmd.add_argument("--batch", type=positive_int, default=None, help=f"batch size (default: {config.batch_size}, or the resumed run's value)")
     train_cmd.add_argument("--lr", type=positive_float, default=None, help=f"learning rate (default: {config.lr}, or the resumed run's value)")
     train_cmd.add_argument("--seed", type=int, default=None, help=f"seed (default: {config.seed}, or the resumed run's value)")
@@ -98,7 +117,7 @@ def build_parser():
     train_cmd.add_argument("--split", type=positive_float, default=None, help=f"training share of the tokens (default: {config.split_ratio}, or the resumed run's value)")
     train_cmd.add_argument("--device", choices=("auto", *devices.LADDER), default="auto", help="auto climbs cuda, xpu, mps, cpu")
 
-    generate = commands.add_parser("generate", help="sample from a run directory")
+    generate = commands.add_parser("generate", help="sample from a run directory", allow_abbrev=False)
     generate.add_argument("--run", required=True, help="run folder, e.g. artifacts/runs/2026-12-18-a")
     generate.add_argument("--ckpt", choices=("auto", "best", "last"), default="auto", help="auto: best if the run has one, else last")
     generate.add_argument("--prompt", default="The ")
@@ -106,10 +125,19 @@ def build_parser():
     generate.add_argument("--temperature", type=positive_float, default=0.8, help="must be > 0 (default: 0.8)")
     generate.add_argument("--device", choices=("auto", *devices.LADDER), default="auto", help="auto climbs cuda, xpu, mps, cpu")
 
-    verify = commands.add_parser("verify", help="check manifests and rebuild artifacts from their inputs")
+    verify = commands.add_parser("verify", help="check manifests and rebuild artifacts from their inputs", allow_abbrev=False)
     verify.add_argument("--tokenizer", default=None, help="verify one tokenizer version (default: all)")
     verify.add_argument("--run", default=None, help="verify one run folder (default: all)")
     verify.add_argument("--full", action="store_true", help=f"re-tokenize the whole corpus instead of the first {REBUILD_PREFIX_CHARS} characters")
+
+    plot = commands.add_parser("plot", help="plot loss curves from run logs", allow_abbrev=False)
+    plot.add_argument("--runs", nargs="+", default=None, help="run names, run folders, or a folder holding runs (default: every run in artifacts/runs)")
+    plot.add_argument("--metrics", nargs="+", choices=("train", "val"), default=["train", "val"], help="curves to draw (default: both; logs hold train and val loss only)")
+    plot.add_argument("--reference", action="append", default=[], metavar="LABEL=VALUE", help="horizontal reference line, repeatable and comma separated, e.g. --reference bigram=2.551,6.2657")
+    plot.add_argument("--init-loss", action="store_true", help="draw ln(vocab_size), the estimated initial loss, from each run's config.json")
+    plot.add_argument("--no-events", action="store_true", help="do not mark resume points from the log's event lines")
+    plot.add_argument("--output", default="artifacts/plots/training_curves.png", help="where to save the figure")
+    plot.add_argument("--show", action="store_true", help="open a window as well as saving")
     return parser
 
 
@@ -277,8 +305,21 @@ def resolve_run_path(value):
     sys.exit(f"error: no run at {value} ({value}/config.json or {candidate}/config.json)\n       known runs: {known}")
 
 
+def plan_end(run_config):
+    """The absolute step a run set out to stop at, or None if it never recorded one."""
+    training = run_config.get("training") or {}
+    if training.get("end_step") is not None:
+        return training["end_step"]
+    start = (run_config.get("resumed_from") or {}).get("step", 0)
+    return start + training["steps"] if training.get("steps") else None
+
+
 def collect_resume(value, requested_ckpt, device):
-    """Gather what a resumed run needs, checking the parent before anything is written."""
+    """Gather what a resumed run needs, checking the parent before anything is written.
+
+    Step and val always describe the checkpoint actually chosen: train_state.pt belongs to
+    ckpt_last.pt, so --resume-ckpt best reads its step from the log and starts a fresh optimizer.
+    """
     parent_dir = resolve_run_path(value)
     parent_config = read_json(parent_dir / "config.json")
     checkpoint = parent_dir / f"ckpt_{requested_ckpt}.pt"
@@ -293,43 +334,91 @@ def collect_resume(value, requested_ckpt, device):
     state = torch.load(state_file, map_location="cpu") if state_file.exists() else None
     log_path = parent_dir / "log.jsonl"
     log_lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
-    logged = [json.loads(line) for line in log_lines if line.strip()]
+    entries = [json.loads(line) for line in log_lines if line.strip()]
+    logged = [entry for entry in entries if "val" in entry]  # skip event lines (resumed/stopped/done)
 
-    if state is not None:
-        start_step, best_val = state["step"], state["best_val"]
-    else:
-        # no train_state.pt: the config only records intent, a killed run never reached its
-        # planned end, so trust the log as evidence and never claim more progress than that
-        recorded = parent_config.get("training") or {}
-        planned = (parent_config.get("resumed_from") or {}).get("step", 0) + recorded["steps"] if recorded.get("steps") else 0
-        last_logged = int(logged[-1]["step"]) if logged else 0
-        start_step = min(planned, last_logged + 1) if planned else last_logged + 1
-        best_val = min((entry["val"] for entry in logged), default=float("inf"))
-        print(
-            f"note: {parent_dir.name} has no {STATE_FILE}, so its optimizer state and exact stopping step are gone; "
-            f"continuing from step {start_step} with a fresh optimizer"
+    if requested_ckpt == "best":
+        # ckpt_best.pt is written at the lowest-val eval, so the log names its step exactly.
+        # train_state.pt describes ckpt_last.pt and must not be restored onto these weights.
+        if logged:
+            best_eval = min(logged, key=lambda entry: entry["val"])
+            start_step, best_val = int(best_eval["step"]), best_eval["val"]
+            label = f"ckpt_best.pt, the lowest-val eval in its log (step {start_step}, val {best_val:.4f})"
+        else:
+            start_step, best_val = 0, float("inf")
+            label = "ckpt_best.pt, but its log has no eval to name a step"
+        state_reason = (
+            f"{STATE_FILE} describes ckpt_last.pt (step {state['step']}), not ckpt_best.pt"
+            if state is not None
+            else f"the parent has no {STATE_FILE}"
         )
+        state = None
+    elif state is not None:
+        start_step, best_val = state["step"], state["best_val"]
+        label = f"ckpt_last.pt, the most recent save (step {start_step})"
+        state_reason = None
+    else:
+        # no state for ckpt_last either: the log is the evidence, the config only intent
+        planned = plan_end(parent_config) or 0
+        finals = [int(entry["step"]) for entry in entries if entry.get("event") in ("stopped", "done") and "step" in entry]
+        evidence = finals[-1] if finals else (int(logged[-1]["step"]) + 1 if logged else 0)
+        start_step = min(planned, evidence) if planned else evidence
+        best_val = min((entry["val"] for entry in logged), default=float("inf"))
+        label = f"ckpt_last.pt, step {start_step} taken from its log"
+        state_reason = f"the parent has no {STATE_FILE}"
     return {
         "parent_dir": parent_dir,
         "parent_config": parent_config,
         "checkpoint": checkpoint,
+        "checkpoint_label": label,
         "state_file": state_file,
         "state": state,
+        "state_reason": state_reason,
         "start_step": start_step,
         "best_val": best_val,
         "log_lines": log_lines,
     }
 
 
+def check_continuity(resume, meta, cache_meta, npz_path, split_ratio, model_cfg, lr):
+    """A resumed run may only continue the same experiment: refuse any silent drift."""
+    parent = resume["parent_config"]
+    parent_training = parent.get("training") or {}
+    problems = []
+
+    def compare(label, parent_value, child_value):
+        if parent_value != child_value:
+            problems.append(f"{label}: parent has {parent_value}, this run asked for {child_value}")
+
+    compare("tokenizer.merges_sha256", parent["tokenizer"]["merges_sha256"], meta["merges_sha256"])
+    compare("data.sha256", parent["data"]["sha256"], sha256_file(npz_path))
+    compare("data.corpus_sha256", parent["data"]["corpus_sha256"], cache_meta["corpus_sha256"])
+    compare("data.split", parent["data"]["split"], split_ratio)
+    for key in ("vocab_size", "block_size", "d_model", "n_head", "n_layers"):
+        compare(f"model.{key}", parent["model"][key], model_cfg[key])
+    if parent_training.get("lr") is not None:
+        compare("training.lr", parent_training["lr"], lr)
+
+    if problems:
+        sys.exit(
+            f"error: {resume['parent_dir'].name} cannot be continued with these settings. A resumed run keeps the\n"
+            "       same data, tokenizer, model shape and lr, otherwise the two segments are different experiments:\n"
+            + "\n".join(f"       - {problem}" for problem in problems)
+            + "\n       start a new experiment without --resume instead"
+        )
+
+
 def run_train(args):
     device = resolve_device(args.device)
+    if args.ckpt is not None and args.resume is None:
+        sys.exit("error: --ckpt only applies together with --resume; it chooses which checkpoint of that run to continue from, it does not resume anything by itself")
 
     resume = None
     parent_training = {}
     recorded_best = None
     tokenizer_name = args.tokenizer
     if args.resume is not None:
-        resume = collect_resume(args.resume, args.resume_ckpt, device)
+        resume = collect_resume(args.resume, args.ckpt or "last", device)
         parent_config = resume["parent_config"]
         parent_training = parent_config.get("training") or {}
         parent_tokenizer = parent_config["tokenizer"]["name"]
@@ -350,7 +439,26 @@ def run_train(args):
             return parent_training[name]
         return fallback
 
-    steps = setting("steps", args.steps, config.steps)
+    first_step = 0 if resume is None else resume["start_step"]
+    if resume is not None:
+        # --steps is an absolute stop step when resuming: a continuation finishes the parent's
+        # plan by default and can only push the end further out by asking for it explicitly
+        parent_end = plan_end(resume["parent_config"])
+        if args.steps is not None:
+            end_step = args.steps
+        elif parent_end is None:
+            sys.exit(f"error: {resume['parent_dir'].name} recorded no planned stop step; pass --steps N with the absolute step to stop at")
+        elif parent_end <= first_step:
+            sys.exit(f"error: {resume['parent_dir'].name} already reached its planned stop at step {first_step}; pass --steps N with N > {first_step} to extend it")
+        else:
+            end_step = parent_end
+        if end_step <= first_step:
+            sys.exit(f"error: --steps {end_step} must be past step {first_step}; a resume only moves forward")
+        steps = end_step - first_step
+    else:
+        steps = args.steps if args.steps is not None else config.steps
+        end_step = steps  # a fresh run starts at 0, so its stop step equals its step count
+
     batch_size = setting("batch_size", args.batch, config.batch_size)
     lr = setting("lr", args.lr, config.lr)
     seed = setting("seed", args.seed, config.seed)
@@ -374,13 +482,22 @@ def run_train(args):
             f"--merges {meta['merges']} --out {tokenizer_dir(next_version())}"
         )
 
+    model_cfg = {
+        "vocab_size": meta["vocab_size"],
+        "block_size": config.block_size,
+        "d_model": config.d_model,
+        "n_head": config.n_head,
+        "n_layers": config.n_layers,
+    }
+    if resume is not None:
+        check_continuity(resume, meta, cache_meta, npz_path, split_ratio, model_cfg, lr)
+
     name = args.run if args.run is not None else next_run_name()
     if resume is not None and name == resume["parent_dir"].name:
         sys.exit(f"error: {name} is the run you are resuming; runs are immutable, pick a new --run name")
     new_dir = run_dir(name)
     refuse_existing(new_dir, "runs are immutable, pick another --run name")
 
-    first_step = 0 if resume is None else resume["start_step"]
     run_config = {
         "created": now(),
         "argv": ["python -m main"] + sys.argv[1:],
@@ -399,15 +516,11 @@ def run_train(args):
             "n_tokens": cache_meta["n_tokens"],
             "split": split_ratio,
         },
-        "model": {
-            "vocab_size": meta["vocab_size"],
-            "block_size": config.block_size,
-            "d_model": config.d_model,
-            "n_head": config.n_head,
-            "n_layers": config.n_layers,
-        },
+        "model": model_cfg,
         "training": {
             "steps": steps,
+            "start_step": first_step,
+            "end_step": end_step,
             "batch_size": batch_size,
             "lr": lr,
             "seed": seed,
@@ -429,6 +542,7 @@ def run_train(args):
             "checkpoint": resume["checkpoint"].name,
             "checkpoint_sha256": sha256_file(resume["checkpoint"]),
             "state": resume["state_file"].name if resume["state"] is not None else None,
+            "optimizer": "restored" if resume["state"] is not None else "fresh",
             "step": resume["start_step"],
             "best_val": recorded_best,
         }
@@ -438,14 +552,20 @@ def run_train(args):
     print(f"corpus:     {corpus} ({cache_meta['n_tokens']} tokens, {str(cache_meta['corpus_sha256'])[:12]}...)")
     print(f"model:      {run_config['model']}")
     if resume is not None:
-        print(f"resumed:    {resume['parent_dir']} from {resume['checkpoint'].name}, step {first_step}, best val {recorded_best if recorded_best is not None else 'none yet'}")
-    print(f"training:   steps {first_step} to {first_step + steps}, batch {batch_size}, lr {lr}, seed {seed}, on {device}")
+        print(f"resume:     {resume['parent_dir']} via {resume['checkpoint_label']}")
+        print(f"            continues to step {end_step}, carrying best val {recorded_best if recorded_best is not None else 'none yet'}")
+        if resume["state"] is not None:
+            print(f"            optimizer restored from {resume['state_file'].name} (step {resume['state']['step']}, {resume['state'].get('device')})")
+        else:
+            print(f"            optimizer fresh: {resume['state_reason']}")
+        resume["state_reason_shown"] = True  # restore() stays quiet about what was already said
+    print(f"training:   steps {first_step} to {end_step} ({steps} this run), batch {batch_size}, lr {lr}, seed {seed}, on {device}")
     print(f"checkpoint: ckpt_last.pt + train_state.pt every {ckpt_every} steps, and on exit even if interrupted")
     result = train(run_config, new_dir, device, resume)
     completed = result["steps"][1] - result["steps"][0]
     if result["interrupted"]:
-        print(f"stopped: {new_dir} | best val {result['best_val']} | {completed} of {steps} steps done")
-        print(f"continue: python -m main train --resume {new_dir.name} --steps {max(steps - completed, 1)}")
+        print(f"stopped: {new_dir} | best val {result['best_val']} | {completed} of {steps} steps done | {result['signal']}")
+        print(f"continue: python -m main train --resume {new_dir.name} --steps {end_step}")
     else:
         print(
             f"done: {new_dir} | best val {result['best_val']} | steps {result['steps'][0]}..{result['steps'][1]} "
@@ -553,8 +673,28 @@ def verify_run(name):
         parent_config_path = Path(resumed["config"])
         if not parent_config_path.exists():
             problems.append(f"{parent_config_path}: the run this one resumed from is gone")
-        elif (read_json(parent_config_path).get("tokenizer") or {}).get("merges_sha256") != run_config["tokenizer"]["merges_sha256"]:
-            problems.append(f"{parent_config_path}: the parent ran with a different tokenizer")
+        else:
+            parent_config = read_json(parent_config_path)
+            if (parent_config.get("tokenizer") or {}).get("merges_sha256") != run_config["tokenizer"]["merges_sha256"]:
+                problems.append(f"{parent_config_path}: the parent ran with a different tokenizer")
+            if (parent_config.get("data") or {}).get("sha256") != run_config["data"]["sha256"]:
+                problems.append(f"{parent_config_path}: the parent ran on different tokenized data")
+            if (parent_config.get("model") or {}) != run_config["model"]:
+                problems.append(f"{parent_config_path}: the parent ran with a different model shape")
+            parent_lr = (parent_config.get("training") or {}).get("lr")
+            if parent_lr is not None and parent_lr != run_config["training"]["lr"]:
+                problems.append(f"{parent_config_path}: the parent ran with lr {parent_lr}, this run with lr {run_config['training']['lr']}")
+
+    training = run_config["training"]
+    if (
+        training.get("start_step") is not None
+        and training.get("end_step") is not None
+        and training["end_step"] - training["start_step"] != training["steps"]
+    ):
+        problems.append(
+            f"{config_path}: training.steps {training['steps']} does not match "
+            f"start_step {training['start_step']} to end_step {training['end_step']}"
+        )
 
     model_cfg = run_config["model"]
     for which in ("best", "last"):
@@ -626,6 +766,46 @@ def run_verify(args):
         sys.exit(1)
 
 
+def resolve_plot_runs(values):
+    """Run names, run folders, or a folder holding runs; default is every run on disk."""
+    if not values:
+        return [run_dir(name) for name in available_runs()]
+    resolved = []
+    for value in values:
+        direct = Path(value)
+        candidate = run_dir(value)
+        if (direct / "log.jsonl").exists() or (direct / "config.json").exists():
+            resolved.append(direct)
+        elif (candidate / "log.jsonl").exists() or (candidate / "config.json").exists():
+            resolved.append(candidate)
+        elif direct.is_dir():
+            children = sorted(p for p in direct.iterdir() if (p / "log.jsonl").exists() or (p / "config.json").exists())
+            if not children:
+                sys.exit(f"error: {direct} holds no runs")
+            resolved.extend(children)
+        else:
+            known = ", ".join(available_runs()) or "none yet"
+            sys.exit(f"error: no run at {value}\n       known runs: {known}")
+    return resolved
+
+
+def run_plot(args):
+    try:
+        references = [pair for text in args.reference for pair in parse_reference(text)]
+        output = plot_runs(
+            resolve_plot_runs(args.runs),
+            metrics=args.metrics,
+            references=references,
+            init_loss=args.init_loss,
+            show_events=not args.no_events,
+            output=args.output,
+            show=args.show,
+        )
+    except ValueError as error:
+        sys.exit(f"error: {error}")
+    print(f"figure: {output}")
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
@@ -633,7 +813,7 @@ def main():
         parser.print_help()
         return
     enter_repo_root()
-    {"tokenize": run_tokenize, "train": run_train, "generate": run_generate, "verify": run_verify}[args.command](args)
+    {"tokenize": run_tokenize, "train": run_train, "generate": run_generate, "verify": run_verify, "plot": run_plot}[args.command](args)
 
 
 if __name__ == "__main__":
